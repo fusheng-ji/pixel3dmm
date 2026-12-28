@@ -1,5 +1,5 @@
 import shutil
-
+import os
 import mediapy
 from PIL import Image, ImageDraw
 import os.path
@@ -43,6 +43,12 @@ def timeit(t0, tag):
     t1 = time()
     #print(f'[PROFILER]: {tag} took {t1-t0} seconds')
     return t1
+
+
+def _safe_rmtree(path: str) -> None:
+    """Deletes a folder if it exists; with delete_preprocessing some have never been created."""
+    if os.path.isdir(path):
+        shutil.rmtree(path)
 
 
 os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
@@ -208,9 +214,17 @@ class Tracker(object):
         flame_mesh_mask = np.load(f'{env_paths.FLAME_ASSETS}/FLAME2020/FLAME_masks/FLAME_masks.pkl', allow_pickle=True, encoding='latin1')
         self.vertex_face_mask = torch.from_numpy(flame_mesh_mask['face']).cuda().long()
 
-
-        self.setup_renderer()
-
+        try:   
+            rgb_orig = np.array(Image.open(f'{DATA_FOLDER}/rgb/{0:05d}.jpg')) / 255
+        except Exception as ex:
+            rgb_orig = np.array(Image.open(f'{DATA_FOLDER}/rgb/{0:05d}.png')) / 255
+        orig_img_size = rgb_orig.shape[:2] # (hight, width)        
+        self.orig_img_size = orig_img_size 
+        crop_info = np.load(f'{DATA_FOLDER}/crop_ymin_ymax_xmin_xmax.npy')    
+        face_box_size = (int(crop_info[1]-crop_info[0]), int(crop_info[3]-crop_info[2]))
+        self.face_box_size = face_box_size
+        self.crop_info = crop_info           
+        self.setup_renderer(orig_size=max(face_box_size))
 
         self.intermediate_exprs = []
         self.intermediate_Rs = []
@@ -224,9 +238,6 @@ class Tracker(object):
 
         self.cached_data = {}
 
-
-
-
     def get_image_size(self):
         return self.image_size[0][0].item(), self.image_size[0][1].item()
 
@@ -237,7 +248,7 @@ class Tracker(object):
         Path(self.mesh_folder).mkdir(parents=True, exist_ok=True)
 
 
-    def setup_renderer(self):
+    def setup_renderer(self, orig_size=None):
         mesh_file = f'{env_paths.head_template}'
         self.config.image_size = self.get_image_size()
         self.flame = FLAME(self.config).to(self.device)
@@ -257,6 +268,14 @@ class Tracker(object):
                                          white_bg= True,
                                          ).to(self.device)
 
+        if orig_size is not None:
+            self.diff_renderer_orig = NVDRenderer(orig_size,
+                                            obj_filename=mesh_file,
+                                            no_sh=self.no_sh,
+                                            white_bg= True,
+                                            ).to(self.device)
+        else:
+            self.diff_renderer_orig = None
 
         self.faces = load_obj(mesh_file)[1]
 
@@ -452,8 +471,9 @@ class Tracker(object):
         self.r_mvps = {}
         for serial in self.cam_pose_nvd.keys():
             self.r_mvps[serial] = ( proj_512 @ self.cam_pose_nvd[serial] )[None, ...]
-
-
+            
+        # r_mvps_orig for original image rendering
+        self.r_mvps_orig = {}
 
 
         n_timesteps = 1
@@ -580,7 +600,7 @@ class Tracker(object):
                         ):
         batch = self.to_cuda(batch)
 
-        images, landmarks, lmk_mask = self.parse_landmarks(batch)
+        images, landmarks, lmk_mask, _ = self.parse_landmarks(batch)
         h, w = images.shape[2:4]
         num_keyframes = 1
 
@@ -739,7 +759,7 @@ class Tracker(object):
 
                 selected_frames_th = torch.from_numpy(selected_frames).long()
                 batch = {k: self.cached_data[k][selected_frames_th, ...] for k in self.cached_data.keys()}
-                images, landmarks, lmk_mask = self.parse_landmarks(batch)
+                images, landmarks, lmk_mask, _ = self.parse_landmarks(batch)
 
                 uv_mask = batch["uv_mask"]
                 normal_mask = batch["normal_mask"]
@@ -1010,7 +1030,7 @@ class Tracker(object):
 
         iters = self.config.iters
         if not is_joint:
-            images, landmarks, lmk_mask = self.parse_landmarks(batch)
+            images, landmarks, lmk_mask, _ = self.parse_landmarks(batch)
 
             uv_mask = batch["uv_mask"]
             normal_mask = batch["normal_mask"]
@@ -1182,9 +1202,10 @@ class Tracker(object):
                         timestep : int = 0,
                         is_final : bool = False,
                         selected_frames = None,
+                        skip_checkpoint = False,
                         ):
         batch = self.to_cuda(batch)
-        images, landmarks, _ = self.parse_landmarks(batch)
+        images, landmarks, _, images_orig = self.parse_landmarks(batch)
 
         if 'uv_map' in batch:
             uv_map = batch['uv_map']
@@ -1209,6 +1230,7 @@ class Tracker(object):
 
         with torch.no_grad():
             self.diff_renderer.reset()
+            self.diff_renderer_orig.reset()
             num_views = len(self.R_base.keys())
             bs = batch['normals'].shape[0] * num_keyframes #self.shape.shape[0]
 
@@ -1243,11 +1265,28 @@ class Tracker(object):
                 proj_512 = nvdiffrast_util.intrinsics2projection(intrinsics,
                                                                  znear=0.1, zfar=5,
                                                                  width=self.config.size,
-                                                                 height=self.config.size)
+                                                                 height=self.config.size) 
+                
+                # intrinsics_orig = get_intrinsics(focal_length, principal_point, use_hack=False, size=max(self.face_box_size))
+                # intrinsics_orig[:, :2, 2] =  intrinsics_orig[:, :2, 2] + torch.Tensor([[self.crop_info[2], self.crop_info[0]]]).float().cuda()
+                # proj_512_orig = nvdiffrast_util.intrinsics2projection(intrinsics_orig,
+                #                                                  znear=0.1, zfar=5,
+                #                                                  width=self.orig_img_size[1],
+                #                                                  height=self.orig_img_size[0],
+                #                                                 ) 
+                intrinsicsx2 = get_intrinsics(focal_length, principal_point, use_hack=False, size=max(self.face_box_size))
+
+                proj_512_orig = nvdiffrast_util.intrinsics2projection(intrinsicsx2,
+                                                                 znear=0.1, zfar=5,
+                                                                 width=self.face_box_size[1],
+                                                                 height=self.face_box_size[0]) 
                 for serial in self.cam_pose_nvd.keys():
                     extr = get_extrinsics(self.R_base[serial], self.t_base[serial])
                     r_mvps = torch.matmul(proj_512, extr.repeat(bs, 1, 1))
-                    self.r_mvps[serial] = r_mvps
+                    self.r_mvps[serial] = r_mvps  
+          
+                    r_mvps_orig = torch.matmul(proj_512_orig, extr.repeat(bs, 1, 1))
+                    self.r_mvps_orig[serial] = r_mvps_orig
             vertices_can, _lmk68, lmkMP, vertices_can_can, vertices_noneck = self.flame(
                 #cameras=torch.inverse(self.R_base[0]),
                 cameras=torch.inverse(self.R_base[0]).repeat(bs, 1, 1),
@@ -1278,6 +1317,13 @@ class Tracker(object):
                                      verts_noneck=vertices_noneck,
                                      verts_depth=proj_vertices[:, :, 2:3],
                                      is_viz=True
+                                     )
+            # add normal map rendering to original image
+            ops_orig = self.diff_renderer_orig(vertices, None, None,
+                                     self.r_mvps_orig[_timestep], self.R_base[_timestep], self.t_base[_timestep],
+                                     verts_can=vertices_can,
+                                     verts_noneck=vertices_noneck,
+                                     verts_depth=proj_vertices[:, :, 2:3],
                                      )
             mask = (self.parse_mask(ops, batch, visualization=True) > 0).float()
             grabbed_depth = ops['actual_rendered_depth'][0, 0,
@@ -1425,6 +1471,8 @@ class Tracker(object):
                 catted_uv_I = None
                 catted_uv_rows = []
 
+            catted_orig_rows = []
+            catted_normal_rows = []
             if normal_map is not None:
                 dilated_eye_mask = 1 - (gaussian_blur(ops['mask_images_eyes'], [self.config.normal_mask_ksize, self.config.normal_mask_ksize], sigma=[1, 1]) > 0).float()
                 l_map = (normal_map - pred_normals_flame_space)
@@ -1447,15 +1495,73 @@ class Tracker(object):
                     catted = predicted_normal
                 # Image.fromarray(catted).show()
                 # print('hi')
+                
+                img_orig = (images_orig.cpu().numpy()*255).astype(np.uint8)
+                # if False:
+                #     pred_normals_orig = ops_orig['normal_images'][:, :, :self.orig_img_size[0], :self.orig_img_size[1]]  # 1 3 512 512 normals in world space
+                # else:
+                #     pred_normals_orig =  -1 * torch.ones_like(images_orig).float().cuda().permute(0, 3, 1, 2) 
+                #     #print( pred_normals_orig.shape, ops_orig['normal_images'].shape, self.face_box_size, self.orig_img_size)
+                #     pred_normals_orig[:, :, self.crop_info[0]:self.crop_info[1], self.crop_info[2]:self.crop_info[3]] = ops_orig['normal_images'][:, :, 0:self.face_box_size[0], 0:self.face_box_size[1]] 
+                pred_normals_orig = ops_orig['normal_images']
+                pred_normals_flame_space_orig = torch.einsum('bxy,bxhw->byhw', rot_mat, pred_normals_orig)   
+                # Ensure pred_normals_flame_space_orig is 4D - einsum may output 3D if batch=1
+                if len(pred_normals_flame_space_orig.shape) == 3:
+                    pred_normals_flame_space_orig = pred_normals_flame_space_orig.unsqueeze(0)
+                
+                foreground_mask =  (torch.sum(ops_orig['normal_images'], dim=1, keepdim=True) == 0).float()
+                pred_normals_flame_space_orig_mask = pred_normals_flame_space_orig * (1 - foreground_mask) +  (-1 * torch.ones_like(pred_normals_flame_space_orig).float().cuda()) * foreground_mask
+                # Ensure pred_normals_flame_space_orig_mask is 4D after operations
+                if len(pred_normals_flame_space_orig_mask.shape) == 3:
+                    pred_normals_flame_space_orig_mask = pred_normals_flame_space_orig_mask.unsqueeze(0)
+                pred_normals_flame_space_orig_copy = -1 * torch.ones_like(images_orig).float().cuda().permute(0, 3, 1, 2)
+                # paste at crop_info, cut to the borders of images_orig and to the rendered size, which may differ by one pixel
+                source_normalized = pred_normals_flame_space_orig_mask
+                if source_normalized.dim() == 3:
+                    source_normalized = source_normalized.unsqueeze(0)
+                if source_normalized.shape[0] != 1:
+                    source_normalized = source_normalized[0:1]
+
+                y0 = int(self.crop_info[0])
+                y1 = int(self.crop_info[1])
+                x0 = int(self.crop_info[2])
+                x1 = int(self.crop_info[3])
+                H_dst, W_dst = pred_normals_flame_space_orig_copy.shape[2], pred_normals_flame_space_orig_copy.shape[3]
+
+                y0 = max(0, min(y0, max(H_dst - 1, 0)))
+                x0 = max(0, min(x0, max(W_dst - 1, 0)))
+                y1 = max(y0 + 1, min(y1, H_dst))
+                x1 = max(x0 + 1, min(x1, W_dst))
+
+                dh = y1 - y0
+                dw = x1 - x0
+                sh = source_normalized.shape[2]
+                sw = source_normalized.shape[3]
+                use_h = min(dh, sh)
+                use_w = min(dw, sw)
+
+                if use_h > 0 and use_w > 0:
+                    pred_normals_flame_space_orig_copy[:, :, y0:y0 + use_h, x0:x0 + use_w] = source_normalized[
+                        :, :, :use_h, :use_w
+                    ]
+                predicted_normal_orig = ((pred_normals_flame_space_orig_copy.permute(0, 2, 3, 1)[...,
+                                     :3] + 1) / 2 * 255).detach().cpu().numpy().astype(np.uint8)
+                catted_orig = np.concatenate([img_orig, predicted_normal_orig, (img_orig*0.5+predicted_normal_orig*0.5).astype(np.uint8)], axis=2)
+                catted_normal = predicted_normal_orig
 
                 for b_i in range(catted.shape[0]):
                     if len(catted_uv_rows) > 0:
                         catted_uv_rows[b_i] = np.concatenate([catted_uv_rows[b_i], catted[b_i]], axis=1)
                     else:
                         catted_uv_rows.append(catted[b_i])
+                        
+                    catted_orig_rows.append(catted_orig[b_i])
+                    catted_normal_rows.append(catted_normal[b_i])
 
 
                 catted_uv_I = Image.fromarray(np.concatenate(catted_uv_rows, axis=0))
+                catted_orig_I = Image.fromarray(np.concatenate(catted_orig_rows, axis=0))
+                catted_normal_I = Image.fromarray(np.concatenate(catted_normal_rows, axis=0))
 
             #if catted_uv_I is not None:
             #    save_fodler_uv = f'{savefolder}'
@@ -1466,13 +1572,10 @@ class Tracker(object):
             #        catted_uv_I.save(f'{save_fodler_uv}/{self.frame}.png')
 
 
-            if not save:
-                return
-
-            # CHECKPOINT
-            self.save_checkpoint(timestep, selected_frames=selected_frames)
-        return catted_uv_I
-
+            if not skip_checkpoint:
+                # CHECKPOINT
+                self.save_checkpoint(timestep, selected_frames=selected_frames)
+        return catted_uv_I, catted_orig_I, catted_normal_I
 
 
     def parse_landmarks(self, batch):
@@ -1489,8 +1592,8 @@ class Tracker(object):
             landmarks = lmk68
         else:
             landmarks = lmk_mask = None
-
-        return images,  landmarks, lmk_mask,
+        images_orig = batch['rgb_orig']
+        return images,  landmarks, lmk_mask, images_orig
 
 
     def read_data(self, timestep):
@@ -1501,6 +1604,10 @@ class Tracker(object):
             rgb = np.array(Image.open(f'{DATA_FOLDER}/cropped/{timestep:05d}.jpg').resize((self.config.size, self.config.size))) / 255
         except Exception as ex:
             rgb = np.array(Image.open(f'{DATA_FOLDER}/cropped/{timestep:05d}.png').resize((self.config.size, self.config.size))) / 255
+        try:   
+            rgb_orig = np.array(Image.open(f'{DATA_FOLDER}/rgb/{timestep:05d}.jpg')) / 255
+        except Exception as ex:
+            rgb_orig = np.array(Image.open(f'{DATA_FOLDER}/rgb/{timestep:05d}.png')) / 255
 
         mica_folder = f'{DATA_FOLDER}/mica'
         mica_files = os.listdir(mica_folder)
@@ -1557,6 +1664,7 @@ class Tracker(object):
             'normal_mask': normal_mask,
             'fg_mask': fg_mask,
             'valid_bg': valid_bg,
+            'rgb_orig': rgb_orig,
         }
         if lms is not None:
             ret_dict['lmk'] = lms
@@ -1611,98 +1719,146 @@ class Tracker(object):
                 self.focal_length.weight = torch.nn.Parameter(focal_length)
                 self.principal_point.weight = torch.nn.Parameter(principal_point)
 
+    def to_tensor(self, data):
+        return torch.from_numpy(data).float().to(self.device)
 
     def run(self):
         timestep = self.config.start_frame
         batch = self.read_data(timestep=timestep)
 
-        # Important to initialize
-        self.create_parameters(0, batch['mica_shape'])
-        self.frame = 0
+        last_checkpoint_file =  f'{self.checkpoint_folder}/{self.MAX_STEPS-1:05d}.frame'
+        if os.path.exists( last_checkpoint_file):
+            already_saved = True 
+        else:
+            already_saved = False
+        if already_saved:
+            # read saved checkpoints from files.
+            print("<<<<<< read saved_checkpoint, SKIP tracking.....")
+            for it, timestep in enumerate(range(self.config.start_frame, self.MAX_STEPS + self.config.start_frame, self.FRAME_SKIP)):  
+                frame = torch.load(f'{self.checkpoint_folder}/{timestep:05d}.frame', weights_only=False)       
+    
+                self.intermediate_exprs.append( self.to_tensor(frame['flame']['exp']) )
+                self.intermediate_Rs.append( self.to_tensor(frame['flame']['R']) )
+                self.intermediate_ts.append( self.to_tensor(frame['flame']['t']) )
+                self.intermediate_eyes.append( self.to_tensor(frame['flame']['eyes']) )
+                self.intermediate_eyelids.append( self.to_tensor(frame['flame']['eyelids']) )
+                self.intermediate_jaws.append(self.to_tensor(frame['flame']['jaw']))
+                self.intermediate_necks.append(self.to_tensor(frame['flame']['neck']))
+                # load global parameters
+                self.shape = self.to_tensor( frame['flame']['shape'] )
+                if self.config.global_camera:
+                    self.focal_length = self.to_tensor( frame['camera']['fl'] )
+                    self.principal_point = self.to_tensor( frame['camera']['pp'] )   
+    
+                self.r_mvps = {0: 0} 
+                self.r_mvps_orig = {0: 0} 
+                self.R_base = {0: self.to_tensor(frame['camera']['R_base_0'])}  
+                self.t_base = {0: self.to_tensor(frame['camera']['t_base_0'])}     
+                intrinsics = get_intrinsics(self.focal_length, self.principal_point, use_hack=False, size=self.config.size)
+                proj_512 = nvdiffrast_util.intrinsics2projection(intrinsics,
+                                                                 znear=0.1, zfar=5,
+                                                                 width=self.config.size,
+                                                                 height=self.config.size)  
+                intrinsicsx2 = get_intrinsics(self.focal_length, self.principal_point, use_hack=False, size=max(self.face_box_size))
+                proj_512_orig = nvdiffrast_util.intrinsics2projection(intrinsicsx2,
+                                                                 znear=0.1, zfar=5,
+                                                                 width=self.face_box_size[1],
+                                                                 height=self.face_box_size[0])  
+              
+                for serial in self.R_base.keys():
+                    extr = get_extrinsics(self.R_base[serial], self.t_base[serial])
+                    r_mvps = proj_512 @ extr
+                    self.r_mvps[serial] = r_mvps
+                    self.r_mvps_orig[serial] =  proj_512_orig @ extr
+            N_FRAMES = len(self.intermediate_exprs)
+            self.prepare_global_optimization(N_FRAMES=N_FRAMES)
+        else:        
+             # Important to initialize
+            self.create_parameters(0, batch['mica_shape'])
+            self.frame = 0
 
-        print('''
-        <<<<<<<< STARTING ONLINE TRACKING PHASE >>>>>>>>
-        ''')
-
-        for timestep in range(self.config.start_frame, self.MAX_STEPS + self.config.start_frame, self.FRAME_SKIP):
-            batch = self.read_data(timestep=timestep)
-            for k in batch.keys():
-                if k not in self.cached_data:
-                    self.cached_data[k] = [batch[k]]
+            print('''
+            <<<<<<<< STARTING ONLINE TRACKING PHASE >>>>>>>>
+            ''')
+            for timestep in range(self.config.start_frame, self.MAX_STEPS + self.config.start_frame, self.FRAME_SKIP):
+                batch = self.read_data(timestep=timestep)
+                for k in batch.keys():
+                    if k not in self.cached_data:
+                        self.cached_data[k] = [batch[k]]
+                    else:
+                        self.cached_data[k].append(batch[k])
+                if timestep == self.config.start_frame:
+                    self.optimize_camera(batch, steps=500, is_first_frame=True)
+                    params = lambda: self.clone_params_keyframes_all(freeze_id=False, freeze_cam=self.config.global_camera, include_neck=self.config.include_neck)
+                    is_first_step = True
                 else:
-                    self.cached_data[k].append(batch[k])
-            if timestep == self.config.start_frame:
-                self.optimize_camera(batch, steps=500, is_first_frame=True)
-                params = lambda: self.clone_params_keyframes_all(freeze_id=False, freeze_cam=self.config.global_camera, include_neck=self.config.include_neck)
-                is_first_step = True
-            else:
-                if self.config.extra_cam_steps:
-                    self.optimize_camera(batch, steps=10, is_first_frame=False)
-                params = lambda: self.clone_params_keyframes_all(freeze_id=True, freeze_cam=self.config.global_camera, include_neck=self.config.include_neck)
-                is_first_step = False
+                    if self.config.extra_cam_steps:
+                        self.optimize_camera(batch, steps=10, is_first_frame=False)
+                    params = lambda: self.clone_params_keyframes_all(freeze_id=True, freeze_cam=self.config.global_camera, include_neck=self.config.include_neck)
+                    is_first_step = False
 
 
-            self.optimize_color(batch, params,
-                                no_lm=self.no_lm,
-                                save_timestep=timestep,
-                                is_first_step=is_first_step
-            )
+                self.optimize_color(batch, params,
+                                    no_lm=self.no_lm,
+                                    save_timestep=timestep,
+                                    is_first_step=is_first_step
+                )
 
-            self.uv_loss_fn.is_next()
-            #self.checkpoint(batch,  visualizations=[[View.GROUND_TRUTH, View.COLOR_OVERLAY, View.LANDMARKS, View.SHAPE]], frame_dst='/initialization', outer_iter=0, timestep=timestep, is_final=True, save=True)
-            self.frame += 1
+                self.uv_loss_fn.is_next()
+                #self.checkpoint(batch,  visualizations=[[View.GROUND_TRUTH, View.COLOR_OVERLAY, View.LANDMARKS, View.SHAPE]], frame_dst='/initialization', outer_iter=0, timestep=timestep, is_final=True, save=True)
+                self.frame += 1
 
-            # save results for global optimization later
-            self.intermediate_exprs.append(self.exp.detach().clone())
-            self.intermediate_Rs.append(self.R.detach().clone())
-            self.intermediate_ts.append(self.t.detach().clone())
-            self.intermediate_eyes.append(self.eyes.detach().clone())
-            self.intermediate_eyelids.append(self.eyelids.detach().clone())
-            self.intermediate_jaws.append(self.jaw.detach().clone())
-            self.intermediate_necks.append(self.neck.detach().clone())
-            if not self.config.global_camera:
-                self.intermediate_fls.append(self.focal_length.detach().clone())
-                self.intermediate_pps.append(self.principal_point.detach().clone())
+                # save results for global optimization later
+                self.intermediate_exprs.append(self.exp.detach().clone())
+                self.intermediate_Rs.append(self.R.detach().clone())
+                self.intermediate_ts.append(self.t.detach().clone())
+                self.intermediate_eyes.append(self.eyes.detach().clone())
+                self.intermediate_eyelids.append(self.eyelids.detach().clone())
+                self.intermediate_jaws.append(self.jaw.detach().clone())
+                self.intermediate_necks.append(self.neck.detach().clone())
+                if not self.config.global_camera:
+                    self.intermediate_fls.append(self.focal_length.detach().clone())
+                    self.intermediate_pps.append(self.principal_point.detach().clone())
 
-            if self.config.early_exit:
-                exit()
+                if self.config.early_exit:
+                    exit()
 
-        for k in self.cached_data.keys():
-            self.cached_data[k] = torch.cat(self.cached_data[k], dim=0)
+            for k in self.cached_data.keys():
+                self.cached_data[k] = torch.cat(self.cached_data[k], dim=0)
 
-        params = lambda: self.clone_params_keyframes_all_joint(freeze_id=False, is_joint=True, include_neck=self.config.include_neck)
-
-
-        if self.config.uv_map_super > 0.0:
-            self.uv_loss_fn.finish_stage1()
-
-        self.config.iters = self.config.global_iters #self.config.iters * 10
-
-        N_FRAMES = len(self.intermediate_exprs)
-        #build optimization targets for global optimization, implement as sparse torch.Embedding
-        self.prepare_global_optimization(N_FRAMES=N_FRAMES)
+            params = lambda: self.clone_params_keyframes_all_joint(freeze_id=False, is_joint=True, include_neck=self.config.include_neck)
 
 
-        if COMPILE:
-            self.flame = torch.compile(self.flame)
-            self.opt_pre = torch.compile(self.opt_pre)
-            self.opt_post = torch.compile(self.opt_post)
+            if self.config.uv_map_super > 0.0:
+                self.uv_loss_fn.finish_stage1()
 
-        print('''
-                <<<<<<<< STARTING GLOBAL TRACKING PHASE >>>>>>>>
-                ''')
+            self.config.iters = self.config.global_iters #self.config.iters * 10
 
-        if N_FRAMES > 1:
+            N_FRAMES = len(self.intermediate_exprs)
+            #build optimization targets for global optimization, implement as sparse torch.Embedding
+            self.prepare_global_optimization(N_FRAMES=N_FRAMES)
 
-            self.optimize_color(None, params,
-                                no_lm=self.no_lm,
-                                save_timestep=1000, #timestep,
-                                is_joint=True,
-                                )
+
+            if COMPILE:
+                self.flame = torch.compile(self.flame)
+                self.opt_pre = torch.compile(self.opt_pre)
+                self.opt_post = torch.compile(self.opt_post)
+
+            print('''
+                    <<<<<<<< STARTING GLOBAL TRACKING PHASE >>>>>>>>
+                    ''')
+
+            if N_FRAMES > 1:
+
+                self.optimize_color(None, params,
+                                    no_lm=self.no_lm,
+                                    save_timestep=1000, #timestep,
+                                    is_joint=True,
+                                    )
 
 
         # render result and save it as a video to get some viusal feedback
-        video_frames = []
+        video_frames, video_frames_orig, video_normals = [], [], []
         for it, timestep in enumerate(range(self.config.start_frame, self.MAX_STEPS + self.config.start_frame, self.FRAME_SKIP)):
             selected_frames = []
             selected_frames_loading = []
@@ -1714,33 +1870,35 @@ class Tracker(object):
             batches = {k: torch.cat([x[k] for x in batches], dim=0) for k in batch.keys()}
             selected_frames = torch.from_numpy(np.array(selected_frames)).long().cuda()
 
-            result_rendering = self.render_and_save(batches, visualizations=[[View.GROUND_TRUTH, View.COLOR_OVERLAY, View.LANDMARKS, View.SHAPE]],
-                                                    frame_dst='/joint_initialization', outer_iter=0, timestep=timestep, is_final=True, selected_frames=selected_frames)
-            video_frames.append(np.array(result_rendering))
+            result_rendering, result_rendering_orig, normal_orig = self.render_and_save(batches, visualizations=[[View.GROUND_TRUTH, View.COLOR_OVERLAY, View.LANDMARKS, View.SHAPE]],
+                                                    frame_dst='/joint_initialization', outer_iter=0, timestep=timestep, is_final=True, selected_frames=selected_frames, skip_checkpoint=already_saved)
+            video_frames.append(np.array(result_rendering)) 
+            video_frames_orig.append(np.array(result_rendering_orig))
+            video_normals.append(np.array(normal_orig))
             self.frame += 1
-
+        os.makedirs(f'{self.save_folder}/{self.actor_name}/', exist_ok=True)
         mediapy.write_video(f'{self.save_folder}/{self.actor_name}/result.mp4', images=video_frames, crf=15, fps=25)
+        mediapy.write_video(f'{self.save_folder}/{self.actor_name}/result2.mp4', images=video_frames_orig, crf=15, fps=25)
+        # gets its name when it is complete: run_p3dmm_batch.py takes this file for a finished tracking
+        normals_path = f'{self.save_folder}/{self.actor_name}/normal_orig2'
+        mediapy.write_video(f'{normals_path}.partial.mp4', images=video_normals, crf=15, fps=25)
+        os.replace(f'{normals_path}.partial.mp4', f'{normals_path}.mp4')
 
-
-        # Optionally delete all preoprocessing artifacts, once tracking is done (only keep cropped images)
+        # deletes only these folders; cropped/ and the other files of the sequence stay
         if self.config.delete_preprocessing:
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/mica')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/p3dmm')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/p3dmm_wGT')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/p3dmm_extraViz')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/pipnet')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/PIPnet_annotated_images')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/PIPnet_landmarks')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/rgb')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/seg_non_crop_annotations')
-            shutil.rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/seg_og')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/mica')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/p3dmm')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/p3dmm_wGT')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/p3dmm_extraViz')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/pipnet')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/PIPnet_annotated_images')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/PIPnet_landmarks')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/rgb')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/seg_non_crop_annotations')
+            _safe_rmtree(f'{env_paths.PREPROCESSED_DATA}/{self.config.video_name}/seg_og')
 
-
+            _safe_rmtree(f'{self.save_folder}/{self.actor_name}/mesh')
+            _safe_rmtree(f'{self.save_folder}/{self.actor_name}/logs')
         print(f'''
                 <<<<<<<< DONE WITH TRACKING {self.actor_name} >>>>>>>>
                 ''')
-
-
-
-
-

@@ -110,5 +110,5 @@ draw_uv_corresp : False # add additional visualizations to result.mp4, e.g. uv-l
 
 save_landmarks : False
 
-save_meshes : True
+save_meshes : False
 delete_preprocessing : False
