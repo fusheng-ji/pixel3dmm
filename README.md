@@ -1,3 +1,13 @@
+> **This is a modified version of [SimonGiebenhain/pixel3dmm](https://github.com/SimonGiebenhain/pixel3dmm)**, which makes the control videos of
+> [ViDS: Video Diffusion Shader using 3D Face Tracking](https://arxiv.org/abs/2607.24124). The changes are in the branch `vids`, which starts at
+> commit 8a2c211 of the original; `master` is the original without changes. The license is that of the original, CC BY-NC 4.0.
+>
+> - The tracker also writes `normal_orig2.mp4`: the normals of the tracked FLAME head, at its place in the original video.
+> - `run_p3dmm_batch.py` runs all steps for a folder of clips, see [2.7](#27-control-videos-for-a-folder-of-clips).
+> - A failed step is an error and is tried again, instead of leaving out frames that a later step needs. Finished steps are not repeated.
+> - Several processes can run at the same time, and names like `001` are not read as numbers.
+> - It also runs with newer versions of PyTorch, and meshes are only saved with `save_meshes=True`.
+
 #  Pixel3DMM: Versatile Screen-Space Priors for Single-Image 3D Face Reconstruction
 [**Paper**](https://arxiv.org/abs/2505.00615) | [**Video**](https://www.youtube.com/watch?v=BwxwEXJwUDc) | [**Project Page**](https://simongiebenhain.github.io/pixel3dmm/) <br>
 
@@ -90,7 +100,7 @@ PATH_TO_VIDEO="/path/to/video.mp4"
 base_name=$(basename $PATH_TO_VIDEO)
 VID_NAME="${base_name%%.*}"
 
-python scripts/run_preprocessing.py --video_or_images_path $PATH_TO_VIDEO
+python scripts/run_preprocessing.py --video_or_images_path $PATH_TO_VIDEO --vid_name $VID_NAME
 ````
 which will perform cropping, facial landmark detection and segmentation and exectute MICA.
 Here, `PATH_TO_VIDEO` can either point to an `.mp4` file, or to a folder with images.
@@ -141,9 +151,21 @@ Running
 ````
 python scripts/viz_head_centric_cameras.py 
 ````
+It needs the meshes of the tracking: run `scripts/track.py` with `save_meshes=True delete_preprocessing=False`.
 
 ### 2.6 Example Inference
 You can run our tracker on example videos, by following the steps described in [2. Face Tracking](#2-face-tracking), and setting `PATH_TO_VIDEO="/path/to/this/repo/example_videos/ex1.mp4`.
+
+### 2.7 Control Videos for a Folder of Clips
+```
+python run_p3dmm_batch.py --input_dir /path/to/clips --output_dir /path/to/control_videos
+```
+runs preprocessing, inference and tracking for every `.mp4` in the folder and its subfolders, and writes `<output_dir>/<clip>/normal_orig2.mp4`. 
+Run it in the root of this repository, with the variables of [1.2](#12-environment-paths) set. Clips that have a control video are skipped.
+
+- The clips need 25 fps and 18 to 1000 frames, or exactly one. Their names must be different and contain no dot except the one of `.mp4`.
+- `--start` and `--end` select a part of the clips, for several processes at the same time.
+- Environment variables: `P3DMM_STAGE_RETRIES` (2) and `P3DMM_STAGE_RETRY_WAIT` (60 seconds) for steps that fail, `P3DMM_OOM_RETRIES` (20) for frames that do not fit into the free GPU memory.
 
 
 
