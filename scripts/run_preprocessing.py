@@ -1,22 +1,45 @@
 import os
+import subprocess
+import sys
+
 import tyro
 
 from pixel3dmm import env_paths
 
 
-def main(video_or_images_path : str):
+def main(video_or_images_path: str, vid_name: str):
+    py = sys.executable
+    code_base = env_paths.CODE_BASE
+    scripts_dir = os.path.join(code_base, 'scripts')
+    mica_dir = os.path.join(code_base, 'src', 'pixel3dmm', 'preprocessing', 'MICA')
 
-    if os.path.isdir(video_or_images_path):
-        vid_name = video_or_images_path.split('/')[-1]
-    else:
-        vid_name = video_or_images_path.split('/')[-1][:-4]
+    subprocess.run(
+        [
+            py,
+            'run_cropping.py',
+            '--video-or-images-path',
+            video_or_images_path,
+            '--vid-name',
+            vid_name,
+        ],
+        cwd=scripts_dir,
+        check=True,
+    )
 
-    os.system(f'cd {env_paths.CODE_BASE}/scripts/ ; python run_cropping.py --video_or_images_path {video_or_images_path}')
+    # MICA writes the input of ArcFace to demo/arcface/<frame>.npy in the code folder and reads it again.
+    # Workers that run at the same time would read each other's faces: one folder per clip instead
+    subprocess.run(
+        [py, 'demo.py', '-video_name', vid_name,
+         '-a', os.path.join(env_paths.PREPROCESSED_DATA, vid_name, 'mica_arcface')],
+        cwd=mica_dir,
+        check=True,
+    )
 
-    os.system(f'cd {env_paths.CODE_BASE}/src/pixel3dmm/preprocessing/MICA ; python demo.py -video_name {vid_name}')
-
-    os.system(f'cd {env_paths.CODE_BASE}/scripts/ ; python run_facer_segmentation.py --video_name {vid_name}')
-
+    subprocess.run(
+        [py, 'run_facer_segmentation.py', '--video-name', vid_name],
+        cwd=scripts_dir,
+        check=True,
+    )
 
 
 if __name__ == '__main__':

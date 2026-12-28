@@ -236,15 +236,16 @@ def demo_image(image_dir, pid, save_dir, preprocess, cfg, input_size, net_stride
                             img_crop, det_ymin, det_ymax, det_xmin, det_xmax = get_cstm_crop(image, detection, detection_max, max_bbox=max_bbox)
                             #n_crop = get_cstm_crop(normals, detection)
                             image = img_crop
+                            # store cropping information:
+                            if not os.path.exists(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy'):
+                                np.save(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy', np.array([det_ymin, det_ymax, det_xmin, det_xmax]))
                         # save cropped image
                         os.makedirs(f'{image_dir}/../cropped/', exist_ok=True)
                         #os.makedirs(f'{image_dir}/../cropped_normals/', exist_ok=True)
                         cv2.imwrite(f'{image_dir}/../cropped/{file_name}', cv2.resize(image, (512, 512)))
                         #cv2.imwrite(f'{image_dir}/../cropped_normals/{file_name[:-4]}.png', cv2.resize(n_crop, (512, 512)))
 
-                        # store cropping information:
-                        if not os.path.exists(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy'):
-                            np.save(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy', np.array([det_ymin, det_ymax, det_xmin, det_xmax]))
+                        
     else:
         for file_name in files:
             image = cv2.imread(f'{image_dir}/{file_name}')

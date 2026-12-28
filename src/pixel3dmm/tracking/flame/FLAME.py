@@ -89,9 +89,14 @@ class FLAME(nn.Module):
         self.register_buffer('parents', parents)
         self.register_buffer('lbs_weights', to_tensor(to_np(flame_model.weights), dtype=self.dtype))
 
-        self.register_buffer('l_eyelid', torch.from_numpy(np.load(f'{os.path.abspath(os.path.dirname(__file__))}/blendshapes/l_eyelid.npy')).to(self.dtype)[None])
-        self.register_buffer('r_eyelid', torch.from_numpy(np.load(f'{os.path.abspath(os.path.dirname(__file__))}/blendshapes/r_eyelid.npy')).to(self.dtype)[None])
-
+        code_base = os.environ.get('PIXEL3DMM_CODE_BASE')
+        blendshapes_path = os.path.join(code_base, 'src', 'pixel3dmm', 'tracking', 'flame', 'blendshapes')
+        print(f"blendshapes: {blendshapes_path}")
+        print(f"l_eyelid.npy exists: {os.path.exists(f'{blendshapes_path}/l_eyelid.npy')}")
+        print(f"r_eyelid.npy exists: {os.path.exists(f'{blendshapes_path}/r_eyelid.npy')}")
+        
+        self.register_buffer('l_eyelid', torch.from_numpy(np.load(f'{blendshapes_path}/l_eyelid.npy')).to(self.dtype)[None])
+        self.register_buffer('r_eyelid', torch.from_numpy(np.load(f'{blendshapes_path}/r_eyelid.npy')).to(self.dtype)[None])
         # Register default parameters
         self._register_default_params('neck_pose_params', 6)
         self._register_default_params('jaw_pose_params', 6)

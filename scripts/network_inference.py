@@ -1,3 +1,4 @@
+import sys
 import traceback
 
 from tqdm import tqdm
@@ -73,12 +74,13 @@ def main(cfg):
     g_weights /= torch.sum(g_weights)
     conv.weight = torch.nn.Parameter(g_weights.unsqueeze(0).unsqueeze(0))
 
-    OUT_NAMES = str(cfg.video_name).split(',')
+    OUT_NAMES = [str(cfg.video_name)]  # one clip, whose name can contain a comma
 
     print(f'''
             <<<<<<<< STARTING PIXEL3DMM INFERENCE for {cfg.video_name} in {prediction_types} MODE >>>>>>>>
             ''')
 
+    failed = []  # frames without output, which tracking needs: then the exit code is not 0
     for OUT_NAME in OUT_NAMES:
         folder = f'{env_paths.PREPROCESSED_DATA}/{OUT_NAME}/'
         IMAGE_FOLDER = f'{folder}/cropped'
@@ -105,7 +107,13 @@ def main(cfg):
                 return
 
         if model is None:
-            model = p3dmm_system.load_from_checkpoint(model_checkpoint, strict=False)
+            # PyTorch 2.6 made weights_only=True the default, which cannot read Lightning checkpoints with OmegaConf objects
+            try:
+                model = p3dmm_system.load_from_checkpoint(
+                    model_checkpoint, strict=False, weights_only=False
+                )
+            except TypeError:
+                model = p3dmm_system.load_from_checkpoint(model_checkpoint, strict=False)
             # TODO: disable randomness, dropout, etc...
             # model.eval()
             model = model.cuda()
@@ -210,11 +218,15 @@ def main(cfg):
 
             except Exception as exx:
                 traceback.print_exc()
-                pass
+                failed.append(f'{OUT_NAME}/{image_names[i]}')
 
     print(f'''
                 <<<<<<<< FINISHED PIXEL3DMM INFERENCE for {cfg.video_name} in {prediction_types} MODE >>>>>>>>
                 ''')
+    if failed:
+        print(f'[network_inference] {cfg.video_name} {prediction_types}: {len(failed)} frames failed: {failed[:10]}',
+              file=sys.stderr, flush=True)
+    return len(failed)
 
 
 
@@ -226,4 +238,4 @@ if __name__ == '__main__':
     cli_conf = OmegaConf.from_cli()
     cfg = OmegaConf.merge(base_conf, cli_conf)
 
-    main(cfg)
+    sys.exit(1 if main(cfg) else 0)

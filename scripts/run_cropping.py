@@ -79,29 +79,39 @@ def unpack_images(base_path, video_or_images_path):
         for i, frame in enumerate(frames):
             Image.fromarray(frame).save(f'{base_path}/{i:05d}.jpg', quality=95)
 
-def main(video_or_images_path : str,
+def main(video_or_images_path : str, vid_name : str,
          max_bbox : bool = True, # not used
          disable_cropping : bool = False):
     if os.path.isdir(video_or_images_path):
         video_name = video_or_images_path.split('/')[-1]
+        # use the subfolder source/ if there is one
+        source_path = os.path.join(video_or_images_path, 'source')
+        if os.path.exists(source_path) and os.path.isdir(source_path):
+            # with source/
+            actual_images_path = source_path
+        else:
+            # without source/
+            actual_images_path = video_or_images_path
     else:
         video_name = video_or_images_path.split('/')[-1][:-4]
+        actual_images_path = video_or_images_path
 
-    base_path = f'{env_paths.PREPROCESSED_DATA}/{video_name}/rgb/'
+    # has to be the vid_name (folder) that run_preprocessing, MICA and facer use
+    seq_name = vid_name.strip() if (vid_name and vid_name.strip()) else video_name
+    seq_root = f'{env_paths.PREPROCESSED_DATA}/{seq_name}'
+    base_path = f'{seq_root}/rgb/'
 
-    unpack_images(base_path, video_or_images_path)
+    unpack_images(base_path, actual_images_path)
 
-    if os.path.exists(f'{env_paths.PREPROCESSED_DATA}/{video_name}/cropped/'):
-        if len(os.listdir(base_path)) == len(os.listdir(f'{env_paths.PREPROCESSED_DATA}/{video_name}/cropped/')):
+    cropped_dir = f'{seq_root}/cropped/'
+    if os.path.exists(cropped_dir):
+        if len(os.listdir(base_path)) == len(os.listdir(cropped_dir)):
             return
 
 
     start_frame = -1
     run('experiments/WFLW/pip_32_16_60_r18_l2_l1_10_1_nb10.py', base_path, start_frame=start_frame, vertical_crop=False,
         static_crop=True, max_bbox=max_bbox, disable_cropping=disable_cropping)
-    # run('experiments/WFLW/pip_32_16_60_r101_l2_l1_10_1_nb10.py', base_path, start_frame=start_frame, vertical_crop=False, static_crop=True)
-
-
 if __name__ == '__main__':
     tyro.cli(main)
 

@@ -29,8 +29,31 @@ import pyvista as pv
 
 from torchvision.transforms.functional import gaussian_blur
 
-glctx = dr.RasterizeCudaContext()
-#glctx = dr.RasterizeGLContext()
+# created when first used, so that importing the module does not compile the plugin
+_glctx = None
+
+def get_glctx():
+    """The rasterizer, created at the first call."""
+    global _glctx
+    if _glctx is None:
+        try:
+            _glctx = dr.RasterizeCudaContext()
+        except Exception as e:
+            print(f"no CUDA rasterizer: {e}")
+            print("trying OpenGL")
+            try:
+                _glctx = dr.RasterizeGLContext()
+            except Exception as e2:
+                print(f"no OpenGL rasterizer either: {e2}")
+                raise
+    return _glctx
+
+# other modules use the name glctx
+class GlctxProxy:
+    def __getattr__(self, name):
+        return getattr(get_glctx(), name)
+    
+glctx = GlctxProxy()
 
 
 from pixel3dmm.tracking import util
@@ -199,7 +222,9 @@ class NVDRenderer(nn.Module):
         pos_clips = transform_pos(r_mvps, vertices_world).float()
 
         if self.rast_out is None:
-            rast_out, rast_out_db = dr.rasterize(glctx, pos_clips, self.pos_idx,
+            # created at the first call
+            ctx = get_glctx()
+            rast_out, rast_out_db = dr.rasterize(ctx, pos_clips, self.pos_idx,
                                                  resolution=[self.image_size, self.image_size])
         else:
             rast_out = self.rast_out
