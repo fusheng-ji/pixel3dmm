@@ -6,6 +6,7 @@
 > - `run_p3dmm_batch.py` runs all steps for a folder of clips, see [2.7](#27-control-videos-for-a-folder-of-clips).
 > - A failed step is an error and is tried again, instead of leaving out frames that a later step needs. Finished steps are not repeated.
 > - Several processes can run at the same time, and names like `001` are not read as numbers.
+> - Clips of one long video can be tracked with the same head shape and camera, so that they fit together: `P3DMM_IDENTITY_FROM`, see 2.7.
 > - It also runs with newer versions of PyTorch, and meshes are only saved with `save_meshes=True`.
 
 #  Pixel3DMM: Versatile Screen-Space Priors for Single-Image 3D Face Reconstruction
@@ -166,6 +167,7 @@ Run it in the root of this repository, with the variables of [1.2](#12-environme
 - The clips need 25 fps and 18 to 1000 frames, or exactly one. Their names must be different and contain no dot except the one of `.mp4`.
 - `--start` and `--end` select a part of the clips, for several processes at the same time.
 - Environment variables: `P3DMM_STAGE_RETRIES` (2) and `P3DMM_STAGE_RETRY_WAIT` (60 seconds) for steps that fail, `P3DMM_OOM_RETRIES` (20) for frames that do not fit into the free GPU memory.
+- A video of more than 1000 frames has to be tracked in pieces. Tracked independently, each piece gets a slightly different head shape and camera, and the head jumps where they meet. Track the first piece as usual and the others with `P3DMM_IDENTITY_FROM=/path/to/the/tracking/result/of/the/first`: they take its head shape, focal length, principal point and crop box, which are not optimized again. The folder needs `checkpoint/` and a copy of `crop_ymin_ymax_xmin_xmax.npy`, which the preprocessing writes to `PIXEL3DMM_PREPROCESSED_DATA/<clip>/`. A piece in which the face leaves this crop box fails. In [ViDS](https://github.com/fusheng-ji/ViDS), `scripts/data/track_long.sh` cuts, tracks and joins a long video.
 
 
 

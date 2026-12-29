@@ -111,6 +111,17 @@ def get_cstm_crop(image, detections, detections_max, max_bbox : bool = False):
     #exit()
 
 
+def crop_box_of(result, detections):
+    """[ymin, ymax, xmin, xmax] of another tracking result, for clips of the same video (see identity_from in tracker.py).
+    detections: the faces of this clip, [label, score, x, y, width, height]"""
+    ymin, ymax, xmin, xmax = map(int, np.load(f'{result}/crop_ymin_ymax_xmin_xmax.npy'))
+    inside = [max(0, min(x + w, xmax) - max(x, xmin)) * max(0, min(y + h, ymax) - max(y, ymin)) / (w * h) for _, _, x, y, w, h in detections]
+    print(f"[cropping] at least {min(inside):.0%} of the face is in the crop box of {result}", flush=True)
+    if min(inside) < 0.75:
+        raise ValueError(f"the face leaves the crop box of {result}: only {min(inside):.0%} of it are inside in frame {int(np.argmin(inside))}")
+    return ymin, ymax, xmin, xmax
+
+
 def demo_image(image_dir, pid, save_dir, preprocess, cfg, input_size, net_stride, num_nb, use_gpu, flip=False, start_frame=0,
                vertical_crop : bool = False,
                static_crop : bool = False,
@@ -195,6 +206,8 @@ def demo_image(image_dir, pid, save_dir, preprocess, cfg, input_size, net_stride
                 succ_files.append(file_name)
 
         assert static_crop, 'Other options currently not supported anymore'
+        identity_from = os.environ.get('P3DMM_IDENTITY_FROM')
+        crop_box = crop_box_of(identity_from, all_detections) if identity_from else None
         if static_crop:
             #if max_bbox:
             det1_max = np.min(np.array([x[2] for x in all_detections]), axis=0)
@@ -235,6 +248,9 @@ def demo_image(image_dir, pid, save_dir, preprocess, cfg, input_size, net_stride
                         if not disable_cropping:
                             img_crop, det_ymin, det_ymax, det_xmin, det_xmax = get_cstm_crop(image, detection, detection_max, max_bbox=max_bbox)
                             #n_crop = get_cstm_crop(normals, detection)
+                            if crop_box is not None:
+                                det_ymin, det_ymax, det_xmin, det_xmax = crop_box
+                                img_crop = image[det_ymin:det_ymax, det_xmin:det_xmax, :]
                             image = img_crop
                             # store cropping information:
                             if not os.path.exists(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy'):

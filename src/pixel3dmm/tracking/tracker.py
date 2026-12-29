@@ -491,6 +491,17 @@ class Tracker(object):
 
         self.shape = nn.Parameter(self.mica_shape.detach().clone())
 
+        # P3DMM_IDENTITY_FROM: head shape, focal length and principal point are those of another tracking result and stay as they are, so that clips of
+        # one video fit together. The crop box comes from there as well, see crop_box_of in pipnet_utils.py
+        identity_from = os.environ.get('P3DMM_IDENTITY_FROM')
+        self.fixed_identity = bool(identity_from)
+        if self.fixed_identity:
+            first = min(f for f in os.listdir(f'{identity_from}/checkpoint') if f.endswith('.frame'))
+            first = torch.load(f'{identity_from}/checkpoint/{first}', weights_only=False)
+            self.shape = nn.Parameter(torch.from_numpy(first['flame']['shape']).to(self.device))
+            self.focal_length = torch.from_numpy(first['camera']['fl']).to(self.device).requires_grad_(True)
+            self.principal_point = torch.from_numpy(first['camera']['pp']).to(self.device).requires_grad_(True)
+
         self.texture_observation_mask = None
 
         self.exp = nn.Parameter(torch.from_numpy(self.expression_params[[0] + self.config.keyframes,..., :]).float().to(self.device))
@@ -621,7 +632,7 @@ class Tracker(object):
             {'params': [self.R], 'lr': lr_mult*0.005}, #0.05},
                   ]
 
-        if is_first_frame:
+        if is_first_frame and not self.fixed_identity:
             params.append({'params': [self.focal_length], 'lr': 0.02})
             params.append({'params': [self.principal_point], 'lr': 0.0001})
 
@@ -1138,7 +1149,8 @@ class Tracker(object):
             optimizer.step()
             optimizer.zero_grad()
             if is_joint:
-                optimizer_id.step()
+                if not self.fixed_identity:
+                    optimizer_id.step()
                 optimizer_id.zero_grad()
 
 
@@ -1789,7 +1801,7 @@ class Tracker(object):
                         self.cached_data[k].append(batch[k])
                 if timestep == self.config.start_frame:
                     self.optimize_camera(batch, steps=500, is_first_frame=True)
-                    params = lambda: self.clone_params_keyframes_all(freeze_id=False, freeze_cam=self.config.global_camera, include_neck=self.config.include_neck)
+                    params = lambda: self.clone_params_keyframes_all(freeze_id=self.fixed_identity, freeze_cam=self.config.global_camera, include_neck=self.config.include_neck)
                     is_first_step = True
                 else:
                     if self.config.extra_cam_steps:
