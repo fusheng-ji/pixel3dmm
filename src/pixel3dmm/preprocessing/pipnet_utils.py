@@ -98,8 +98,8 @@ def get_cstm_crop(image, detections, detections_max, max_bbox : bool = False):
         min_overflow = min(det_xmin, det_ymin)
         det_xmin += -min_overflow
         det_ymin += -min_overflow
-    if det_xmax > image_width -1 or det_ymax > image_height - 1:
-        max_overflow = max(det_xmax - image_width -1, det_ymax - image_height-1)
+    if det_xmax > image_width or det_ymax > image_height:  # both are exclusive, see det_crop
+        max_overflow = max(det_xmax - image_width, det_ymax - image_height)
         det_xmax -= max_overflow
         det_ymax -= max_overflow
 
@@ -109,6 +109,25 @@ def get_cstm_crop(image, detections, detections_max, max_bbox : bool = False):
     return det_crop, det_ymin, det_ymax, det_xmin, det_xmax
     #Image.fromarray(det_crop).show()
     #exit()
+
+
+def detect_face(detector, image, thresh=0.6):
+    """[label, score, x, y, width, height] of the most certain face"""
+    faces = [det for det in detector.detect(image, thresh, 1)[0] if det[0] == 'face']
+    if not faces:
+        raise ValueError("Found no face")
+    face = max(faces, key=lambda x: x[1])
+    if face[1] < 0.75:
+        raise ValueError("Found face with too low detections confidence as max confidence")
+    return face
+
+
+def static_faces(detections):
+    """[label, score, x, y, width, height] of the mean face of a video and of the box around all its faces, for get_cstm_crop"""
+    x, y, w, h = np.array([det[2:6] for det in detections]).T
+    label, score = detections[0][:2]
+    return ([label, score, *np.array([x.mean(), y.mean(), w.mean(), h.mean()]).astype(np.int32)],
+            [label, score, *np.array([x.min(), y.min(), (x + w).max() - x.min(), (y + h).max() - y.min()]).astype(np.int32)])
 
 
 def crop_box_of(result, detections):
@@ -194,42 +213,23 @@ def demo_image(image_dir, pid, save_dir, preprocess, cfg, input_size, net_stride
 
 
 
-                detections, _ = detector.detect(image, my_thresh, 1)
-                dets_filtered = [det for det in detections if det[0] == 'face']
-                dets_filtered.sort(key=lambda x: -1 * x[1])
-                detections = dets_filtered
-                if detections[0][1] < 0.75:
-                    raise ValueError("Found face with too low detections confidence as max confidence")
-                all_detections.append(detections[0])
+                all_detections.append(detect_face(detector, image, my_thresh))
                 all_images.append(image)
                 #all_normals.append(normals)
                 succ_files.append(file_name)
 
         assert static_crop, 'Other options currently not supported anymore'
         identity_from = os.environ.get('P3DMM_IDENTITY_FROM')
-        crop_box = crop_box_of(identity_from, all_detections) if identity_from else None
+        crop_file = f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy'
+        if identity_from:
+            crop_box = crop_box_of(identity_from, all_detections)
+        elif os.path.exists(crop_file):  # from scripts/crop_box_of_video.py, or from an interrupted run
+            crop_box = tuple(map(int, np.load(crop_file)))
+        else:
+            crop_box = None
         if static_crop:
-            #if max_bbox:
-            det1_max = np.min(np.array([x[2] for x in all_detections]), axis=0)
-            det2_max = np.min(np.array([x[3] for x in all_detections]), axis=0)
-            det3_max = np.max(np.array([x[4]+x[2]-det1_max for x in all_detections]), axis=0)
-            det4_max = np.max(np.array([x[5]+x[3]-det2_max for x in all_detections]), axis=0)
-            det1 = np.mean(np.array([x[2] for x in all_detections]), axis=0)
-            det2 = np.mean(np.array([x[3] for x in all_detections]), axis=0)
-            det3 = np.mean(np.array([x[4] for x in all_detections]), axis=0)
-            det4 = np.mean(np.array([x[5] for x in all_detections]), axis=0)
-
-            det_smoothed = np.stack([det1, det2, det3, det4], axis=0).astype(np.int32)
-            det_smoothed_max = np.stack([det1_max, det2_max, det3_max, det4_max], axis=0).astype(np.int32)
-            all_detections_smoothed = []  # = [[x[0], x[1], x_smoothed[0], x_smoothed[1], x_smoothed[2], x_smoothed[3]] for x, x_smoothed in zip()]
-            all_detections_max_smoothed = []  # = [[x[0], x[1], x_smoothed[0], x_smoothed[1], x_smoothed[2], x_smoothed[3]] for x, x_smoothed in zip()]
-            for i, det in enumerate(all_detections):
-                all_detections_smoothed.append(
-                    [det[0], det[1], det_smoothed[0], det_smoothed[1], det_smoothed[2], det_smoothed[3]])
-                all_detections_max_smoothed.append(
-                    [det[0], det[1], det_smoothed_max[0], det_smoothed_max[1], det_smoothed_max[2], det_smoothed_max[3]])
-            all_detections = all_detections_smoothed
-            all_detections_max = all_detections_max_smoothed
+            face, face_max = static_faces(all_detections)
+            all_detections, all_detections_max = [face] * len(all_detections), [face_max] * len(all_detections)
         else:
             if len(all_detections) > 11:
                 WINDOW_LENGTH = 11
@@ -253,8 +253,8 @@ def demo_image(image_dir, pid, save_dir, preprocess, cfg, input_size, net_stride
                                 img_crop = image[det_ymin:det_ymax, det_xmin:det_xmax, :]
                             image = img_crop
                             # store cropping information:
-                            if not os.path.exists(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy'):
-                                np.save(f'{image_dir}/../crop_ymin_ymax_xmin_xmax.npy', np.array([det_ymin, det_ymax, det_xmin, det_xmax]))
+                            if not os.path.exists(crop_file):
+                                np.save(crop_file, np.array([det_ymin, det_ymax, det_xmin, det_xmax]))
                         # save cropped image
                         os.makedirs(f'{image_dir}/../cropped/', exist_ok=True)
                         #os.makedirs(f'{image_dir}/../cropped_normals/', exist_ok=True)
